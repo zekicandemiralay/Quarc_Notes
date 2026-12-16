@@ -75,6 +75,70 @@ function elementWins(a, b) {
   return (a.versionNonce ?? 0) < (b.versionNonce ?? 0);
 }
 
+// Only the changed strokes of a drawing, applied onto the server's copy, so
+// a device never has to upload a whole notebook for a few new words.
+//   delta = { elements: [{ el, after }], files }
+// `after` is the id of the element just below this one on the sender's
+// canvas (null: the very bottom, where highlighter goes); it places elements
+// the server doesn't have yet. Existing elements follow the same "newer
+// version wins" rule as a full merge. Long-deleted strokes are dropped here,
+// as devices used to do before sending the whole drawing.
+const DELETED_RETENTION_MS = 14 * 24 * 3600 * 1000;
+
+function applyInkDelta(ink, delta, now = Date.now()) {
+  const base = ink && !Array.isArray(ink) && Array.isArray(ink.elements) ? ink : { elements: [], appState: { viewBackgroundColor: 'transparent' } };
+  const elements = base.elements.filter((el) => el && typeof el.id === 'string');
+  const at = new Map(elements.map((el, i) => [el.id, i]));
+  const fresh = new Map(); // after -> new elements that go right above it
+  const added = new Map();
+  for (const entry of delta.elements) {
+    const el = entry?.el;
+    if (!el || typeof el.id !== 'string') continue;
+    const i = at.get(el.id);
+    if (i !== undefined) {
+      if (elementWins(el, elements[i])) elements[i] = el;
+    } else if (!added.has(el.id)) {
+      const after = typeof entry.after === 'string' ? entry.after : null;
+      added.set(el.id, el);
+      if (!fresh.has(after)) fresh.set(after, []);
+      fresh.get(after).push(el);
+    }
+  }
+
+  const out = [];
+  // Iterative: consecutive new strokes form a chain thousands long.
+  const emit = (first) => {
+    const stack = [first];
+    while (stack.length) {
+      const el = stack.pop();
+      out.push(el);
+      const above = fresh.get(el.id);
+      if (above) {
+        fresh.delete(el.id);
+        for (let k = above.length - 1; k >= 0; k--) stack.push(above[k]);
+      }
+    }
+  };
+  const bottom = fresh.get(null);
+  if (bottom) {
+    fresh.delete(null);
+    bottom.forEach(emit);
+  }
+  elements.forEach(emit);
+  while (fresh.size) {
+    const [after, list] = fresh.entries().next().value; // predecessor unknown: on top
+    fresh.delete(after);
+    list.forEach(emit);
+  }
+
+  const cutoff = now - DELETED_RETENTION_MS;
+  return {
+    ...base,
+    elements: out.filter((el) => !el.isDeleted || (el.updated || 0) > cutoff),
+    files: { ...(base.files || {}), ...(delta.files || {}) },
+  };
+}
+
 function mergeScenes(serverInk, clientInk) {
   // The pre-Excalidraw format was a bare array of strokes; it has no
   // per-element versions to merge on, so the incoming copy wins.
@@ -108,4 +172,4 @@ function mergeScenes(serverInk, clientInk) {
   return { ...serverInk, ...clientInk, elements, files };
 }
 
-module.exports = { extractText, extractCanvasText, extractWikilinkIds, mergeScenes };
+module.exports = { extractText, extractCanvasText, extractWikilinkIds, mergeScenes, applyInkDelta };

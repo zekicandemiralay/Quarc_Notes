@@ -300,3 +300,90 @@ test('search snippets are HTML-escaped (note text is never markup)', async () =>
   assert.ok(!hit.snippet.includes('<img'));
   assert.ok(hit.snippet.includes('&lt;img'));
 });
+
+// ---------- changed strokes only (ink_delta) and lean pulls ----------
+
+const stroke = (id, version = 1, extra = {}) => el(id, version, { updated: Date.now(), ...extra });
+const change = (elements, extra = {}) => ({ ink_delta: { elements, ...extra } });
+const scene = async (id) => (await api('GET', `/api/pages/${id}`)).body.ink_json;
+const order = async (id) => (await scene(id)).elements.map((e) => e.id);
+
+test('only the changed strokes are sent, and land where they were drawn', async () => {
+  const ink = { elements: [stroke('a'), stroke('b'), stroke('c')], appState: {}, files: {} };
+  const created = (await push([{ id: 'd1', fields: { type: 'canvas', ink_json: ink } }])).body.results[0];
+
+  // New strokes: on top, a highlight at the very bottom, one in the middle.
+  const r = (await push([{ id: 'd1', base_updated_at: created.updated_at, fields: change([
+    { el: stroke('h'), after: null },
+    { el: stroke('a2'), after: 'a' },
+    { el: stroke('d'), after: 'c' },
+    { el: stroke('e'), after: 'd' },
+  ], { files: { f1: { id: 'f1', dataURL: 'data:,' } } }) }])).body.results[0];
+  assert.equal(r.status, 'ok');
+  assert.equal(r.ink_applied, true);
+  assert.equal(r.page, undefined, "the device's own save doesn't send the notebook back");
+  assert.deepEqual(await order('d1'), ['h', 'a', 'a2', 'b', 'c', 'd', 'e']);
+  assert.ok((await scene('d1')).files.f1);
+
+  // An erase (newer version, deleted) applies; a stale copy of it doesn't undo it.
+  await push([{ id: 'd1', base_updated_at: r.updated_at, fields: change([{ el: stroke('b', 2, { isDeleted: true }), after: 'a2' }]) }]);
+  await push([{ id: 'd1', base_updated_at: r.updated_at, fields: change([{ el: stroke('b', 1), after: 'a2' }]) }]);
+  const b = (await scene('d1')).elements.find((e) => e.id === 'b');
+  assert.equal(b.isDeleted, true);
+  assert.equal((await scene('d1')).elements.length, 7);
+});
+
+test('a long run of new strokes is applied without blowing the stack', async () => {
+  const created = (await push([{ id: 'd2', fields: { type: 'canvas', ink_json: { elements: [stroke('start')] } } }])).body.results[0];
+  const many = Array.from({ length: 20000 }, (_, i) => ({ el: stroke(`n${i}`), after: i ? `n${i - 1}` : 'start' }));
+  await push([{ id: 'd2', base_updated_at: created.updated_at, fields: change(many) }]);
+  const ids = await order('d2');
+  assert.equal(ids.length, 20001);
+  assert.deepEqual([ids[0], ids[1], ids[20000]], ['start', 'n0', 'n19999']);
+});
+
+test('changed strokes from two devices merge; the one behind gets the whole drawing', async () => {
+  const created = (await push([{ id: 'd3', fields: { type: 'canvas', ink_json: { elements: [stroke('a')] } } }])).body.results[0];
+  await sleep(5);
+  await push([{ id: 'd3', base_updated_at: created.updated_at, fields: change([{ el: stroke('tablet'), after: 'a' }]) }], { client_id: 'tablet' });
+  await sleep(5);
+  const r = (await push([{ id: 'd3', base_updated_at: created.updated_at, fields: change([{ el: stroke('pc'), after: 'a' }]) }], { client_id: 'pc' })).body.results[0];
+  assert.equal(r.ink_applied, true);
+  assert.ok(r.page, 'the pc was behind: it gets the merged notebook');
+  assert.deepEqual(r.page.ink_json.elements.map((e) => e.id).sort(), ['a', 'pc', 'tablet']);
+});
+
+test('the server asks for the whole drawing when it cannot apply changes', async () => {
+  const r = (await push([{ id: 'nope', fields: change([{ el: stroke('x'), after: null }]) }])).body.results[0];
+  assert.equal(r.status, 'need_full');
+  assert.equal((await api('GET', '/api/pages/nope')).status, 404, 'no half notebook is created');
+
+  // Pre-Excalidraw drawings (a bare array) are never merged into.
+  await push([{ id: 'old', fields: { type: 'canvas', ink_json: [{ points: [] }] } }]);
+  const o = (await push([{ id: 'old', fields: change([{ el: stroke('x'), after: null }]) }])).body.results[0];
+  assert.equal(o.status, 'need_full');
+
+  // A new notebook sent with its drawing plus changes is fine.
+  const n = (await push([{ id: 'd4', fields: { type: 'canvas', ink_json: { elements: [stroke('a')] }, ...change([{ el: stroke('b'), after: 'a' }]) } }])).body.results[0];
+  assert.equal(n.status, 'ok');
+});
+
+test('long-deleted strokes are dropped as new changes arrive', async () => {
+  const old = Date.now() - 20 * 24 * 3600 * 1000;
+  const created = (await push([{ id: 'd5', fields: { type: 'canvas', ink_json: { elements: [stroke('a'), el('gone', 2, { isDeleted: true, updated: old })] } } }])).body.results[0];
+  await push([{ id: 'd5', base_updated_at: created.updated_at, fields: change([{ el: stroke('b'), after: 'a' }]) }]);
+  assert.deepEqual(await order('d5'), ['a', 'b']);
+});
+
+test('a lean pull leaves big drawings out, and only for devices that ask', async () => {
+  const big = { elements: Array.from({ length: 1200 }, (_, i) => stroke(`s${i}`, 1, { pad: 'x'.repeat(60) })) };
+  await push([{ id: 'big', fields: { type: 'canvas', title: 'Big', ink_json: big } }, { id: 'small', fields: { type: 'canvas', ink_json: { elements: [] } } }]);
+  const lean = (await api('GET', '/api/sync/pull?v=2&lean=1&since=')).body.pages;
+  const b = lean.find((p) => p.id === 'big');
+  assert.equal(b.ink_omitted, true);
+  assert.equal(b.ink_json, undefined);
+  assert.equal(b.title, 'Big');
+  assert.ok(lean.find((p) => p.id === 'small').ink_json, 'small drawings still come along');
+  const full = (await pull()).body.pages.find((p) => p.id === 'big');
+  assert.equal(full.ink_json.elements.length, 1200, 'older apps get everything, as before');
+});

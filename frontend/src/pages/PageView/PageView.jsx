@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useOutletContext, useParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { Star, Menu, ChevronRight, Copy, Download, SmilePlus, RotateCcw, Trash2, MoveHorizontal, Check } from 'lucide-react';
-import { getPage, updatePage, setFavorite, restorePage, purgePage } from '../../lib/api';
+import { getPage, updatePage, saveInk, setFavorite, restorePage, purgePage } from '../../lib/api';
 import { usePageIndex, ancestorsOf } from '../../lib/pageIndex';
 import { on } from '../../lib/events';
 import { countWords } from '../../lib/content';
@@ -128,15 +128,20 @@ export default function PageView() {
 
   useEffect(() => () => titleTimer.current && saveTitle(titleRef.current?.value ?? ''), [id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Bound to the page an editor was opened with, not the address: while moving
+  // to another page, the old editor's last save must still go to its own page.
+  const openId = page?.id;
   const handleContentSave = useCallback(
     (content_json, opts) => {
-      updatePage(id, { content_json }, opts);
+      updatePage(openId, { content_json }, opts);
       setWords(countWords(content_json));
     },
-    [id]
+    [openId]
   );
-  const handleInkSave = useCallback((ink_json, opts) => updatePage(id, { ink_json }, opts), [id]);
-  const handleSettingsChange = useCallback((canvas_settings) => updatePage(id, { canvas_settings }), [id]);
+  // A notebook reports what changed ({ changes, files }), or — after converting
+  // an old drawing — the whole of it ({ full }).
+  const handleInkSave = useCallback((update, opts) => (update.full ? updatePage(openId, { ink_json: update.full }, opts) : saveInk(openId, update)), [openId]);
+  const handleSettingsChange = useCallback((canvas_settings) => updatePage(openId, { canvas_settings }), [openId]);
 
   if (page === undefined) return <Spinner />;
   if (page === null) {

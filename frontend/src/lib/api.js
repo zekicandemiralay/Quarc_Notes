@@ -1,8 +1,9 @@
 import { db } from './db';
 import { syncSoon, clearLocalData } from './sync';
+import { readInk, writeInk, removeInk } from './inkStore';
 import { apiUrl } from './apiUrl';
 import { extractText, extractWikilinkIds } from './content';
-import { reloadPageIndex, patchPageMeta } from './pageIndex';
+import { reloadPageIndex, patchPageMeta, usePageIndex } from './pageIndex';
 
 const uuidv4 = () => crypto.randomUUID();
 
@@ -17,43 +18,51 @@ function parseJson(value, fallback) {
   }
 }
 
-// Dexie row -> page object (JSON parsed).
+// Dexie row -> page object (JSON parsed). The drawing of a notebook isn't in
+// the row; getPage adds it.
 export function parsePage(row) {
   if (!row) return null;
   return {
     ...row,
     content_json: parseJson(row.content_json, []),
-    ink_json: parseJson(row.ink_json, []),
     canvas_settings: { ...DEFAULT_CANVAS_SETTINGS, ...parseJson(row.canvas_settings, {}) },
   };
 }
 
-const JSON_FIELDS = new Set(['content_json', 'ink_json', 'canvas_settings']);
+const JSON_FIELDS = new Set(['content_json', 'canvas_settings']);
+// Writing pauses between words are frequent; sync a notebook a bit later.
+const INK_SYNC_DELAY = 4000;
 
 function toRowValue(key, value) {
   return JSON_FIELDS.has(key) ? JSON.stringify(value ?? (key === 'canvas_settings' ? {} : [])) : value;
 }
 
+// Adds to the page's waiting change. `ink`: 'full' (send the whole drawing)
+// or the ids of changed elements. Call inside a transaction on outbox+pages.
+async function addToOutbox(id, { fields = {}, deleted, purge, base, ink } = {}) {
+  const existing = await db.outbox.get(id);
+  const row = existing ? null : await db.pages.get(id);
+  const entry = existing || {
+    id,
+    rev: 0,
+    queued_at: Date.now(),
+    base_updated_at: base !== undefined ? base : row?.server_updated_at ?? null,
+    fields: {},
+  };
+  entry.rev += 1;
+  entry.fields = { ...entry.fields, ...fields };
+  if (deleted !== undefined) entry.deleted = deleted;
+  if (purge) entry.purge = true;
+  if (ink === 'full') entry.ink = 'full';
+  else if (ink?.length && entry.ink !== 'full') entry.ink = [...new Set([...(entry.ink || []), ...ink])];
+  await db.outbox.put(entry);
+}
+
 // Records a change in the outbox, merged into any change already waiting
 // for that page (only changed fields are sent, so edits of different
 // fields on different devices don't overwrite each other).
-async function queue(id, { fields = {}, deleted, purge, base } = {}) {
-  await db.transaction('rw', db.outbox, db.pages, async () => {
-    const existing = await db.outbox.get(id);
-    const row = await db.pages.get(id);
-    const entry = existing || {
-      id,
-      rev: 0,
-      queued_at: Date.now(),
-      base_updated_at: base !== undefined ? base : row?.server_updated_at ?? null,
-      fields: {},
-    };
-    entry.rev += 1;
-    entry.fields = { ...entry.fields, ...fields };
-    if (deleted !== undefined) entry.deleted = deleted;
-    if (purge) entry.purge = true;
-    await db.outbox.put(entry);
-  });
+async function queue(id, change) {
+  await db.transaction('rw', db.outbox, db.pages, () => addToOutbox(id, change));
   syncSoon();
 }
 
@@ -71,7 +80,9 @@ export async function listPageMeta({ trash = false } = {}) {
 }
 
 export async function getPage(id) {
-  return parsePage(await db.pages.get(id));
+  const page = parsePage(await db.pages.get(id));
+  if (page) page.ink_json = page.type === 'canvas' ? await readInk(id) : [];
+  return page;
 }
 
 export async function createPage({ title = '', parent_id = null, type = 'doc', icon = null, content_json = [], ink_json = null, canvas_settings = null, sort_order } = {}) {
@@ -83,7 +94,6 @@ export async function createPage({ title = '', parent_id = null, type = 'doc', i
     icon,
     type,
     content_json,
-    ink_json: ink_json ?? (type === 'canvas' ? { elements: [], appState: {} } : []),
     canvas_settings: { ...DEFAULT_CANVAS_SETTINGS, ...(canvas_settings || {}) },
     sort_order: sort_order ?? Date.now(),
     is_deleted: 0,
@@ -92,16 +102,20 @@ export async function createPage({ title = '', parent_id = null, type = 'doc', i
     updated_at: now,
     server_updated_at: null,
   };
-  await db.pages.put({
-    ...page,
-    content_json: JSON.stringify(page.content_json),
-    ink_json: JSON.stringify(page.ink_json),
-    canvas_settings: JSON.stringify(page.canvas_settings),
+  const isCanvas = type === 'canvas';
+  const ink = isCanvas ? ink_json ?? { elements: [], appState: {} } : [];
+  await db.transaction('rw', db.pages, db.ink, db.inkOps, async () => {
+    await db.pages.put({
+      ...page,
+      content_json: JSON.stringify(page.content_json),
+      canvas_settings: JSON.stringify(page.canvas_settings),
+    });
+    if (isCanvas) await writeInk(page.id, JSON.stringify(ink));
   });
   const { id, is_deleted, created_at, updated_at, server_updated_at, ...fields } = page; // eslint-disable-line no-unused-vars
-  await queue(id, { fields, base: null });
+  await queue(id, { fields, base: null, ink: isCanvas ? 'full' : undefined });
   await reloadPageIndex({ immediate: true });
-  return page;
+  return { ...page, ink_json: ink };
 }
 
 // `opts.base`: the server version the caller's content was built on (the
@@ -110,12 +124,42 @@ export async function createPage({ title = '', parent_id = null, type = 'doc', i
 export async function updatePage(id, patch, opts = {}) {
   const row = await db.pages.get(id);
   if (!row) return null;
+  const { ink_json: ink, ...fields } = patch;
   const rowPatch = { updated_at: new Date().toISOString() };
-  for (const [key, value] of Object.entries(patch)) rowPatch[key] = toRowValue(key, value);
-  await db.pages.update(id, rowPatch);
-  await queue(id, { fields: patch, base: opts.base });
-  patchPageMeta(id, { ...patch, updated_at: rowPatch.updated_at });
+  for (const [key, value] of Object.entries(fields)) rowPatch[key] = toRowValue(key, value);
+  await db.transaction('rw', db.pages, db.ink, db.inkOps, db.outbox, async () => {
+    await db.pages.update(id, rowPatch);
+    if (ink !== undefined) await writeInk(id, JSON.stringify(ink));
+    await addToOutbox(id, { fields, base: opts.base, ink: ink !== undefined ? 'full' : undefined });
+  });
+  syncSoon();
+  patchPageMeta(id, { ...fields, updated_at: rowPatch.updated_at });
   return parsePage({ ...row, ...rowPatch });
+}
+
+// Saves what changed on a notebook (see inkDelta.js): only those elements are
+// written here and sent to the server, however big the notebook is.
+export async function saveInk(id, { changes = [], files = {} }) {
+  const records = [
+    ...changes.map(({ el, after }) => ({ pageId: id, id: el.id, el, after })),
+    ...Object.entries(files).map(([fileId, file]) => ({ pageId: id, id: `file:${fileId}`, file })),
+  ];
+  if (!records.length) return;
+  const now = new Date().toISOString();
+  let saved = false;
+  await db.transaction('rw', db.pages, db.inkOps, db.outbox, async () => {
+    if (!(await db.pages.get(id))) return; // deleted forever meanwhile
+    await db.pages.update(id, { updated_at: now });
+    await db.inkOps.bulkPut(records);
+    await addToOutbox(id, { ink: records.map((r) => r.id) });
+    saved = true;
+  });
+  if (!saved) return;
+  syncSoon(INK_SYNC_DELAY);
+  // The "edited" time on screen (and the sidebar's order) needn't move with
+  // every few words: each update re-renders them.
+  const shown = Date.parse(usePageIndex.getState().byId[id]?.updated_at || 0);
+  if (Date.parse(now) - shown > 60_000) patchPageMeta(id, { updated_at: now });
 }
 
 async function subtreeIds(id) {
@@ -159,6 +203,7 @@ export async function restorePage(id) {
 export async function purgePage(id) {
   const ids = await subtreeIds(id);
   await db.pages.where('id').anyOf(ids).delete();
+  await removeInk(ids);
   // Edits still queued for the sub-pages are moot now.
   await db.outbox.where('id').anyOf(ids.filter((x) => x !== id)).delete();
   await queue(id, { purge: true });

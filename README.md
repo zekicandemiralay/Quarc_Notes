@@ -124,3 +124,7 @@ server version their edit was based on; the server detects real conflicts per pa
 (another device changed it since) and resolves them without losing anything. Older app
 versions' push/pull format is still accepted.
 
+Notebooks save and sync only the strokes that changed (`ink_delta`; the app keeps each drawing
+apart from the page list, in IndexedDB tables `ink` and `inkOps`), and `pull?lean=1` leaves large
+drawings out unless another device changed them, so writing costs the same on page 1 and page 10.
+

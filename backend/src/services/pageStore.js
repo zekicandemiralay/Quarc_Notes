@@ -5,7 +5,7 @@
 
 const { v4: uuidv4 } = require('uuid');
 const { NOW, DEFAULT_CANVAS_SETTINGS } = require('../db');
-const { extractText, extractCanvasText, extractWikilinkIds, mergeScenes } = require('./content');
+const { extractText, extractCanvasText, extractWikilinkIds, mergeScenes, applyInkDelta } = require('./content');
 
 const MAX_TITLE = 500;
 const MAX_ICON = 32;
@@ -148,6 +148,11 @@ function cleanFields(fields) {
   }
   if (fields.ink_json !== undefined && fields.ink_json !== null && typeof fields.ink_json === 'object') {
     out.ink_json = fields.ink_json;
+  }
+  // Changed strokes only (see applyInkDelta); routes/sync.js turns it into ink_json.
+  if (fields.ink_delta && typeof fields.ink_delta === 'object' && Array.isArray(fields.ink_delta.elements)) {
+    const files = fields.ink_delta.files;
+    out.ink_delta = { elements: fields.ink_delta.elements, files: files && typeof files === 'object' && !Array.isArray(files) ? files : {} };
   }
   if (fields.parent_id === null || typeof fields.parent_id === 'string') out.parent_id = fields.parent_id || null;
   if (typeof fields.sort_order === 'number' && Number.isFinite(fields.sort_order)) out.sort_order = fields.sort_order;
@@ -294,4 +299,5 @@ module.exports = {
   createConflictCopy,
   hasContentConflict,
   mergeScenes,
+  applyInkDelta,
 };

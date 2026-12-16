@@ -3,6 +3,8 @@ const router = express.Router();
 const { getDb, NOW } = require('../db');
 const store = require('../services/pageStore');
 
+const LEAN_INK_BYTES = 64 * 1024;
+
 // Pull: everything for this user updated since `since` (the serverTime the
 // client got from its previous pull), so it can refresh its offline cache.
 //
@@ -20,7 +22,18 @@ router.get('/pull', (req, res) => {
     .prepare(`SELECT * FROM pages WHERE user_id = ? AND updated_at ${v2 ? '>=' : '>'} ? ORDER BY updated_at ASC`)
     .all(req.user.id, since);
 
-  const body = { serverTime, pages: pages.map(store.serialize) };
+  // lean=1: a big drawing is left out (`ink_omitted`); the device fetches it
+  // only if it doesn't already have this version (its own save, usually).
+  const lean = req.query.lean === '1';
+  const serialize = (p) => {
+    if (!lean || (p.ink_json?.length || 0) <= LEAN_INK_BYTES) return store.serialize(p);
+    const out = store.serialize({ ...p, ink_json: null });
+    delete out.ink_json;
+    out.ink_omitted = true;
+    return out;
+  };
+
+  const body = { serverTime, pages: pages.map(serialize) };
   if (v2) {
     body.deleted = db
       .prepare('SELECT id FROM deleted_pages WHERE user_id = ? AND deleted_at >= ?')
@@ -62,9 +75,21 @@ function applyMutation(db, userId, clientId, conflictLabel, raw, opts) {
   }
 
   const fields = store.cleanFields(m.fields);
+  const delta = fields.ink_delta;
+  delete fields.ink_delta;
   let current = store.getOwned(db, userId, m.id);
   let writer = clientId;
   const result = { id: m.id, status: 'ok' };
+
+  if (delta && fields.ink_json === undefined) {
+    // Changed strokes need the drawing they belong to. Without it (the server
+    // lost it, or it's in the pre-Excalidraw format) ask for the whole thing.
+    if (!current) return store.isTombstoned(db, userId, m.id) ? { id: m.id, status: 'gone' } : { id: m.id, status: 'need_full' };
+    const ink = store.parseJson(current.ink_json, null);
+    if (Array.isArray(ink) && ink.length) return { id: m.id, status: 'need_full' };
+    fields.ink_json = store.applyInkDelta(ink, delta);
+    result.ink_applied = true; // tells the device this server understood the delta
+  }
 
   if (!current) {
     if (store.isTombstoned(db, userId, m.id)) return { id: m.id, status: 'gone' };

@@ -2,6 +2,8 @@ import { create } from 'zustand';
 import { db } from './db';
 import { apiUrl } from './apiUrl';
 import { emit } from './events';
+import { readInk, writeInk, removeInk, hasInk } from './inkStore';
+import { elementKey } from './inkDelta';
 import { toIso } from './time';
 import i18n from '../i18n';
 
@@ -49,7 +51,6 @@ export function fromServer(p) {
     icon: p.icon ?? null,
     type: p.type || 'doc',
     content_json: JSON.stringify(p.content_json ?? []),
-    ink_json: JSON.stringify(p.ink_json ?? []),
     canvas_settings: JSON.stringify(p.canvas_settings ?? {}),
     sort_order: p.sort_order ?? 0,
     is_deleted: p.is_deleted ? 1 : 0,
@@ -63,6 +64,33 @@ export function fromServer(p) {
 let syncing = false;
 let syncAgain = false;
 
+// Stores the server's copy of a page (its drawing in its own table). Call
+// inside a transaction on pages, ink and inkOps.
+async function putServerPage(p) {
+  await db.pages.put(fromServer(p));
+  if ((p.type || 'doc') === 'canvas') await writeInk(p.id, JSON.stringify(p.ink_json ?? []));
+  else await removeInk([p.id]);
+}
+
+// A server from before stroke-by-stroke saving ignores `ink_delta`; once seen,
+// whole drawings are sent for a while (it may be updated any time).
+let noDeltaSince = 0;
+const deltaSupported = () => Date.now() - noDeltaSince > 3600 * 1000;
+
+// The changed elements of a notebook, or null if they can't all be found
+// (then the whole drawing is sent).
+async function readDelta(pageId, ids) {
+  const ops = await db.inkOps.bulkGet(ids.map((id) => [pageId, id]));
+  if (ops.some((op) => !op)) return null;
+  const elements = [];
+  const files = {};
+  for (const op of ops) {
+    if (op.file) files[op.file.id] = op.file;
+    else elements.push({ el: op.el, after: op.after });
+  }
+  return { elements, files };
+}
+
 async function getCursor() {
   const row = await db.meta.get('sync_cursor_v2');
   return row?.value || '';
@@ -73,12 +101,21 @@ async function pushOutbox() {
   if (!pending.length) return;
 
   const sentRevs = new Map(pending.map((e) => [e.id, e.rev]));
-  const mutations = pending.map((e) => {
-    const m = { id: e.id, base_updated_at: e.base_updated_at, fields: e.fields || {} };
+  const sentDelta = new Map(); // page id -> Map(element id -> version sent)
+  const mutations = [];
+  for (const e of pending) {
+    const m = { id: e.id, base_updated_at: e.base_updated_at, fields: { ...(e.fields || {}) } };
     if (e.deleted !== undefined) m.deleted = e.deleted;
     if (e.purge) m.purge = true;
-    return m;
-  });
+    if (e.ink && !e.purge) {
+      const delta = e.ink !== 'full' && deltaSupported() ? await readDelta(e.id, e.ink) : null;
+      if (delta) {
+        m.fields.ink_delta = delta;
+        sentDelta.set(e.id, new Map([...delta.elements.map(({ el }) => [el.id, elementKey(el)]), ...Object.keys(delta.files).map((f) => [`file:${f}`, ''])]));
+      } else m.fields.ink_json = await readInk(e.id);
+    }
+    mutations.push(m);
+  }
 
   const res = await fetch(apiUrl('/api/sync/push'), {
     method: 'POST',
@@ -91,7 +128,7 @@ async function pushOutbox() {
 
   const changed = [];
   const conflicts = [];
-  await db.transaction('rw', db.outbox, db.pages, async () => {
+  await db.transaction('rw', db.outbox, db.pages, db.ink, db.inkOps, async () => {
     for (const r of results) {
       const entry = await db.outbox.get(r.id);
       // Edited again while this push was in flight: keep the newer entry.
@@ -103,17 +140,35 @@ async function pushOutbox() {
         if (!modifiedSince) await db.outbox.delete(r.id);
         continue;
       }
+      // The changed strokes weren't applied (an older server, or it needs the
+      // whole drawing): keep the change and send everything next time.
+      if (r.status === 'need_full' || (r.status === 'ok' && sentDelta.has(r.id) && !r.ink_applied && !r.purged)) {
+        if (r.status === 'ok') noDeltaSince = Date.now();
+        await db.outbox.update(r.id, { ink: 'full' });
+        syncAgain = true;
+        continue;
+      }
       if (r.status !== 'ok' && r.status !== 'gone') continue;
 
       if (!modifiedSince) await db.outbox.delete(r.id);
       if (r.status === 'gone' || r.purged) {
-        if (!modifiedSince) await db.pages.delete(r.id);
+        if (!modifiedSince) {
+          await db.pages.delete(r.id);
+          await removeInk([r.id]);
+        }
         changed.push(r.id);
         continue;
       }
       if (r.conflict_copy_id) conflicts.push(r.conflict_copy_id);
 
       if (modifiedSince) {
+        // Written on meanwhile: keep only what the server doesn't have yet.
+        const sent = sentDelta.get(r.id);
+        if (sent && Array.isArray(entry.ink)) {
+          const now = await db.inkOps.bulkGet(entry.ink.map((i) => [r.id, i]));
+          const ink = entry.ink.filter((i, k) => !sent.has(i) || (now[k]?.el ? elementKey(now[k].el) !== sent.get(i) : false));
+          await db.outbox.update(r.id, { ink });
+        }
         // A merge result isn't in the newer entry yet: leave its base alone
         // so the server merges again rather than taking it as a follow-up.
         if (!r.merged) await db.outbox.update(r.id, { base_updated_at: r.updated_at });
@@ -122,8 +177,9 @@ async function pushOutbox() {
       if (r.page) {
         const row = fromServer(r.page);
         const local = await db.pages.get(r.id);
-        await db.pages.put(row);
-        if (!local || local.content_json !== row.content_json || local.ink_json !== row.ink_json || local.is_deleted !== row.is_deleted || local.parent_id !== row.parent_id) {
+        await putServerPage(r.page);
+        // (A notebook's copy is only sent back when it differs: merged, or restored.)
+        if (!local || row.type === 'canvas' || local.content_json !== row.content_json || local.is_deleted !== row.is_deleted || local.parent_id !== row.parent_id) {
           changed.push(r.id);
         }
       } else {
@@ -135,27 +191,46 @@ async function pushOutbox() {
   if (conflicts.length) emit('conflict-copies', conflicts);
 }
 
+// A pulled page this device already has at this version (its own last save,
+// or the page at the cursor's edge).
+async function isCurrent(p) {
+  const local = await db.pages.get(p.id);
+  return !!local && local.server_updated_at === p.updated_at && (!p.ink_omitted || (await hasInk(p.id)));
+}
+
 async function pullFromServer() {
   const since = await getCursor();
-  const res = await fetch(apiUrl(`/api/sync/pull?v=2&since=${encodeURIComponent(since)}`), { credentials: 'include' });
+  const res = await fetch(apiUrl(`/api/sync/pull?v=2&lean=1&since=${encodeURIComponent(since)}`), { credentials: 'include' });
   if (!res.ok) throw new Error(`pull failed: ${res.status}`);
   const { pages, serverTime, deleted = [] } = await res.json();
 
+  // Big drawings come without their ink: fetch only those changed elsewhere.
+  const whole = new Map();
+  for (const p of pages) {
+    if (!p.ink_omitted || (await db.outbox.get(p.id)) || (await isCurrent(p))) continue;
+    const full = await fetch(apiUrl(`/api/pages/${p.id}`), { credentials: 'include' });
+    if (full.status === 404) continue; // deleted forever just now
+    if (!full.ok) throw new Error(`pull failed: ${full.status}`); // keep the cursor: try again
+    whole.set(p.id, await full.json());
+  }
+
   const changed = [];
-  await db.transaction('rw', db.pages, db.outbox, db.meta, async () => {
+  await db.transaction('rw', db.pages, db.outbox, db.meta, db.ink, db.inkOps, async () => {
     for (const p of pages) {
       // Local changes still queued: keep them. The push answers with the
       // server's version if this copy was out of date.
       if (await db.outbox.get(p.id)) continue;
-      const local = await db.pages.get(p.id);
-      if (local && local.server_updated_at === p.updated_at) continue;
-      await db.pages.put(fromServer(p));
+      if (await isCurrent(p)) continue;
+      const page = p.ink_omitted ? whole.get(p.id) : p;
+      if (!page) continue;
+      await putServerPage(page);
       changed.push(p.id);
     }
     for (const id of deleted) {
       if (await db.outbox.get(id)) continue;
       if (await db.pages.get(id)) {
         await db.pages.delete(id);
+        await removeInk([id]);
         changed.push(id);
       }
     }
@@ -222,7 +297,9 @@ export function startSyncLoop() {
 // Wipes the local cache (used on logout / account switch, so the next
 // account never sees the previous one's notes).
 export async function clearLocalData() {
-  await db.transaction('rw', db.pages, db.outbox, db.meta, async () => {
+  await db.transaction('rw', db.pages, db.outbox, db.meta, db.ink, db.inkOps, async () => {
+    await db.ink.clear();
+    await db.inkOps.clear();
     await db.pages.clear();
     await db.outbox.clear();
     await db.meta.clear();

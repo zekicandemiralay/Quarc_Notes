@@ -18,16 +18,19 @@ export function strokeToFreedrawElement(stroke) {
   const minY = Math.min(...ys);
   const maxX = Math.max(...xs);
   const maxY = Math.max(...ys);
-  const relPoints = points.map((p) => [p.x - minX, p.y - minY]);
-  const pressures = points.map((p) => (typeof p.pressure === 'number' ? p.pressure : 0.5));
+  // `round`: two decimals (a hundredth of a pixel) instead of sixteen digits
+  // per number, which roughly halves the size of a handwritten notebook.
+  const fix = stroke.round ? (v, k = 100) => Math.round(v * k) / k : (v) => v;
+  const relPoints = points.map((p) => [fix(p.x - minX), fix(p.y - minY)]);
+  const pressures = points.map((p) => (typeof p.pressure === 'number' ? fix(p.pressure, 1000) : 0.5));
 
   return {
     id: randomId(),
     type: 'freedraw',
-    x: minX,
-    y: minY,
-    width: Math.max(1, maxX - minX),
-    height: Math.max(1, maxY - minY),
+    x: fix(minX),
+    y: fix(minY),
+    width: Math.max(1, fix(maxX - minX)),
+    height: Math.max(1, fix(maxY - minY)),
     angle: 0,
     strokeColor: stroke.color || '#1f2937',
     backgroundColor: 'transparent',

@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, memo, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Excalidraw,
@@ -16,6 +16,8 @@ import { strokeToFreedrawElement } from '../../lib/freehandElement';
 import { strokeToPath2D, STROKE_OPTIONS } from '../../lib/freehand';
 import { recognizeShape, adjustShape, shapeOutline } from '../../lib/shapeRecognition';
 import { db } from '../../lib/db';
+import { changedElements, rememberElements, elementKey } from '../../lib/inkDelta';
+import { readInk, foldInk } from '../../lib/inkStore';
 import { on } from '../../lib/events';
 import useSettings from '../../store/settingsStore';
 import Popover, { MenuItem, MenuSeparator } from '../../components/Popover';
@@ -63,7 +65,6 @@ const TAP_MOVE_TOLERANCE = 10;
 const DOUBLE_TAP_MS = 350;
 const DOUBLE_TAP_DIST = 40;
 const TWO_FINGER_TAP_MS = 300;
-const DELETED_RETENTION_MS = 14 * 24 * 3600 * 1000; // erased strokes are kept this long so offline devices sync the erase
 // Excalidraw's dark theme renders the scene through this filter; the live
 // preview (and colour swatches) use it too, so ink looks the same while
 // being drawn as after.
@@ -114,11 +115,6 @@ function isEraserButton(e) {
   return e.pointerType === 'pen' && ((e.buttons & 32) !== 0 || (e.buttons & 2) !== 0 || e.button === 5 || e.button === 2);
 }
 
-function pruneDeleted(elements) {
-  const cutoff = Date.now() - DELETED_RETENTION_MS;
-  return elements.filter((el) => !el.isDeleted || (el.updated || 0) > cutoff);
-}
-
 const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsChange }, ref) {
   const { t, i18n } = useTranslation();
   const isDark = useSettings((s) => s.isDark);
@@ -135,7 +131,7 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
     const legacy = isLegacyInkFormat(raw);
     const scene = legacy ? convertLegacyInk(raw) : raw || {};
     // Closes the gaps left by cuts made before 1.2.10 (saved with the next edit).
-    return { elements: pinCutJoints(scene.elements || []), files: scene.files || {}, legacy };
+    return { elements: pinCutJoints(scene.elements || []), stored: scene.elements || [], files: scene.files || {}, legacy };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page.id]);
 
@@ -192,7 +188,15 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
   const saveTimer = useRef(null);
   const viewSaveTimer = useRef(null);
   const savedVersion = useRef(null);
-  const lastSavedJson = useRef(null);
+  // What is already stored, per element (and image file): a save writes only
+  // the difference. Filled from the stored drawing on first use.
+  const savedKeys = useRef(null);
+  const savedFiles = useRef(null);
+  const legacyPending = useRef(initial.legacy);
+  if (!savedKeys.current) {
+    savedKeys.current = rememberElements(initial.legacy ? [] : initial.stored);
+    savedFiles.current = new Set(Object.keys(initial.files));
+  }
   const contentBase = useRef(page.server_updated_at ?? null);
 
   const isDrawTool = activeToolType === 'freedraw';
@@ -353,17 +357,30 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
     if (!api) return;
     const all = api.getSceneElementsIncludingDeleted();
     const version = getSceneVersion(all);
-    if (version === savedVersion.current) return;
+    const convert = legacyPending.current;
+    if (version === savedVersion.current && !convert) return;
     savedVersion.current = version;
-    const elements = pruneDeleted(all);
-    const files = {};
     const allFiles = api.getFiles();
-    for (const el of elements) {
-      if (el.type === 'image' && !el.isDeleted && el.fileId && allFiles[el.fileId]) files[el.fileId] = allFiles[el.fileId];
+    if (convert) {
+      // The old stroke format was converted on opening: store it whole, once.
+      legacyPending.current = false;
+      rememberElements(all, savedKeys.current);
+      onChange({ full: { elements: all, appState: { viewBackgroundColor: 'transparent' }, files: allFiles } }, { base: contentBase.current });
+      return;
     }
-    const ink = { elements, appState: { viewBackgroundColor: 'transparent' }, files };
-    lastSavedJson.current = JSON.stringify(ink);
-    onChange(ink, { base: contentBase.current });
+    // Only what changed: the cost of a save doesn't grow with the notebook.
+    const changes = changedElements(all, savedKeys.current);
+    if (!changes.length) return;
+    const files = {};
+    for (const { el } of changes) {
+      if (el.type === 'image' && !el.isDeleted && el.fileId && !savedFiles.current.has(el.fileId)) {
+        if (!allFiles[el.fileId]) continue; // still loading: saved with it next time
+        files[el.fileId] = allFiles[el.fileId];
+        savedFiles.current.add(el.fileId);
+      }
+      savedKeys.current.set(el.id, elementKey(el));
+    }
+    onChange({ changes, files });
   }
 
   // For the page: export reads the notebook exactly as it is on screen.
@@ -395,6 +412,8 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
       document.removeEventListener('visibilitychange', onHide);
       window.removeEventListener('pagehide', saveNow);
       if (saveTimer.current) saveNow();
+      // Once the next page is on screen, fold this visit's changes into the stored drawing.
+      setTimeout(() => foldInk(page.id).catch(() => {}), 1500);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -409,20 +428,13 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
         const row = await db.pages.get(page.id);
         const api = apiRef.current;
         if (!row || !api || row.server_updated_at === contentBase.current) return;
-        if (row.ink_json === lastSavedJson.current) {
-          contentBase.current = row.server_updated_at;
-          return;
-        }
-        let remote;
-        try {
-          remote = JSON.parse(row.ink_json);
-        } catch {
-          return;
-        }
+        const remote = await readInk(page.id);
         if (!Array.isArray(remote?.elements)) return;
         if (remote.files) api.addFiles(Object.values(remote.files));
         const merged = reconcileElements(api.getSceneElementsIncludingDeleted(), pinCutJoints(remote.elements), api.getAppState());
         api.updateScene({ elements: merged, captureUpdate: CaptureUpdateAction.NEVER });
+        rememberElements(remote.elements, savedKeys.current); // already stored: not saved again
+        for (const fileId of Object.keys(remote.files || {})) savedFiles.current.add(fileId);
         contentBase.current = row.server_updated_at;
         savedVersion.current = getSceneVersion(remote.elements);
         try {
@@ -539,6 +551,20 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
   }
 
   // ---------- Excalidraw wiring ----------
+
+  // Excalidraw is React.memo'd, but new callback functions would redraw the
+  // whole editor on every render of this component (every stroke's state
+  // change). These stay the same and call the current handlers.
+  const editorHandlers = useRef({});
+  const editorCallbacks = useMemo(
+    () => ({
+      api: (...args) => editorHandlers.current.api(...args),
+      change: (...args) => editorHandlers.current.change(...args),
+      scroll: (...args) => editorHandlers.current.scroll(...args),
+    }),
+    []
+  );
+  editorHandlers.current = { api: handleExcalidrawAPI, change: handleExcalidrawChange, scroll: handleScrollChange };
 
   function handleExcalidrawAPI(api) {
     apiRef.current = api;
@@ -817,6 +843,7 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
             color: d.color,
             size: d.size / (EXCALIDRAW_FREEDRAW_SIZE_FACTOR * zoom),
             simulatePressure: false,
+            round: true,
           });
           el.opacity = opacity;
           el.roughness = 0;
@@ -1532,7 +1559,7 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
         `}</style>
         <canvas ref={paperRef} className="pointer-events-none absolute inset-0" />
         <Excalidraw
-          excalidrawAPI={handleExcalidrawAPI}
+          excalidrawAPI={editorCallbacks.api}
           initialData={{
             elements: initial.elements,
             files: initial.files,
@@ -1543,8 +1570,8 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
               currentItemStrokeColor: settings.penColor,
             },
           }}
-          onChange={handleExcalidrawChange}
-          onScrollChange={handleScrollChange}
+          onChange={editorCallbacks.change}
+          onScrollChange={editorCallbacks.scroll}
           theme={paperDark ? 'dark' : 'light'}
           langCode={i18n.language === 'tr' ? 'tr-TR' : 'en'}
           UIOptions={UI_OPTIONS}
@@ -1652,4 +1679,6 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
   );
 });
 
-export default CanvasPage;
+// Renaming, "edited" times and the like re-render the page around it; the
+// canvas only when its own props change.
+export default memo(CanvasPage);
