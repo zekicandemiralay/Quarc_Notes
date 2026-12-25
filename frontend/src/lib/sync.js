@@ -204,26 +204,15 @@ async function pullFromServer() {
   if (!res.ok) throw new Error(`pull failed: ${res.status}`);
   const { pages, serverTime, deleted = [] } = await res.json();
 
-  // Big drawings come without their ink: fetch only those changed elsewhere.
-  const whole = new Map();
-  for (const p of pages) {
-    if (!p.ink_omitted || (await db.outbox.get(p.id)) || (await isCurrent(p))) continue;
-    const full = await fetch(apiUrl(`/api/pages/${p.id}`), { credentials: 'include' });
-    if (full.status === 404) continue; // deleted forever just now
-    if (!full.ok) throw new Error(`pull failed: ${full.status}`); // keep the cursor: try again
-    whole.set(p.id, await full.json());
-  }
-
+  // What came complete is stored at once, so a new device lists its pages
+  // right away.
   const changed = [];
   await db.transaction('rw', db.pages, db.outbox, db.meta, db.ink, db.inkOps, async () => {
     for (const p of pages) {
       // Local changes still queued: keep them. The push answers with the
       // server's version if this copy was out of date.
-      if (await db.outbox.get(p.id)) continue;
-      if (await isCurrent(p)) continue;
-      const page = p.ink_omitted ? whole.get(p.id) : p;
-      if (!page) continue;
-      await putServerPage(page);
+      if (p.ink_omitted || (await db.outbox.get(p.id)) || (await isCurrent(p))) continue;
+      await putServerPage(p);
       changed.push(p.id);
     }
     for (const id of deleted) {
@@ -234,9 +223,34 @@ async function pullFromServer() {
         changed.push(id);
       }
     }
-    await db.meta.put({ key: 'sync_cursor_v2', value: serverTime });
   });
   if (changed.length) emit('pages-changed', changed);
+
+  // Big drawings come without their ink: fetch those changed elsewhere, one at
+  // a time, and keep each as it arrives. A first sync can be many megabytes,
+  // and a phone stops it whenever the app is left: it must go on from where it
+  // was, not start over (and only one drawing is held in memory).
+  let failed = null;
+  for (const p of pages) {
+    if (!p.ink_omitted || (await db.outbox.get(p.id)) || (await isCurrent(p))) continue;
+    try {
+      const full = await fetch(apiUrl(`/api/pages/${p.id}`), { credentials: 'include' });
+      if (full.status === 404) continue; // deleted forever just now
+      if (!full.ok) throw new Error(`pull failed: ${full.status}`);
+      const page = await full.json();
+      let stored = false;
+      await db.transaction('rw', db.pages, db.outbox, db.ink, db.inkOps, async () => {
+        if (await db.outbox.get(p.id)) return; // edited here meanwhile
+        await putServerPage(page);
+        stored = true;
+      });
+      if (stored) emit('pages-changed', [p.id]);
+    } catch (err) {
+      failed = err; // the others can still come
+    }
+  }
+  if (failed) throw failed; // keep the cursor: the missing ones are asked for again
+  await db.meta.put({ key: 'sync_cursor_v2', value: serverTime });
 }
 
 export async function sync() {

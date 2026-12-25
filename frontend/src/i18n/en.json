@@ -154,6 +154,8 @@
     "search": "Search",
     "searchHint": "Find anything (Ctrl K)",
     "recent": "Recently edited",
+    "downloading": "Downloading your notes… keep the app open.",
+    "downloadFailed": "Couldn't download your notes yet. Check the connection (VPN); it will try again.",
     "empty": "Nothing here yet — create your first page.",
     "tipsTitle": "Tips",
     "tipLinks": "In a page, type [ to link to another page. Linked pages show “Linked mentions”.",

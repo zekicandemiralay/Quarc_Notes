@@ -154,6 +154,8 @@
     "search": "Ara",
     "searchHint": "Her şeyi bulun (Ctrl K)",
     "recent": "Son düzenlenenler",
+    "downloading": "Notlarınız indiriliyor… uygulamayı açık tutun.",
+    "downloadFailed": "Notlarınız henüz indirilemedi. Bağlantıyı (VPN) kontrol edin; tekrar denenecek.",
     "empty": "Henüz bir şey yok — ilk sayfanızı oluşturun.",
     "tipsTitle": "İpuçları",
     "tipLinks": "Bir sayfada başka bir sayfaya bağlantı vermek için [ yazın. Bağlantı verilen sayfalarda “Bağlantılı sayfalar” görünür.",
