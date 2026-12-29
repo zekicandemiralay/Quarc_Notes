@@ -25,7 +25,7 @@ import { askConfirm } from '../../components/ConfirmDialog';
 import CanvasToolbar from './canvas/CanvasToolbar';
 import { clipPolylineByPolygon, boundingBoxIntersectsPolygon, getCuttableOutline, cutOutline, pinCutJoints } from './canvas/selectionCut';
 import { shapeToElements, inkWidth, EXCALIDRAW_FREEDRAW_SIZE_FACTOR } from './canvas/elements';
-import { createEraser, withCompanions } from './canvas/eraser';
+import { createEraser, rubOut, withCompanions } from './canvas/eraser';
 import { wrapNewText } from './canvas/textWrap';
 import {
   sheetDims,
@@ -648,7 +648,7 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
       ctx.restore();
     }
 
-    drawPendingErasure(ctx);
+    rubOutTouched();
     const e = eraserCursor.current;
     if (e) {
       ctx.save();
@@ -865,10 +865,10 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
   //
   // Both the pen's eraser button and the toolbar's eraser (ours, not
   // Excalidraw's: see canvas/eraser.js). Like Excalidraw's: strokes touched
-  // during the gesture are shown faded, and all deleted together when the pen
-  // lifts — one undo step. (Deleting them live and "committing" at the end
-  // doesn't work: Excalidraw's updateScene leaves already-applied changes out
-  // of the undo history.)
+  // during the gesture leave the screen at once, and are deleted together when
+  // the pen lifts — one undo step. (Deleting them live and "committing" at the
+  // end doesn't work: Excalidraw's updateScene leaves already-applied changes
+  // out of the undo history.)
 
   function eraseAt(p) {
     const api = apiRef.current;
@@ -892,7 +892,7 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
       tool,
       last: p,
       pending: new Map(),
-      faded: new Map(), // element id -> its outline on screen
+      shapes: new Map(), // element id -> where its ink is on screen
       eraser: createEraser(api.getSceneElements()),
     };
     eraserCursor.current = p;
@@ -914,15 +914,25 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
     scheduleOverlay();
   }
 
-  function cancelErase() {
+  function dropErase() {
     erasing.current = null;
     eraserCursor.current = null;
     scheduleOverlay();
   }
 
+  // The gesture turned out to be something else (a pinch): bring back what was
+  // rubbed out.
+  function cancelErase() {
+    const er = erasing.current;
+    dropErase();
+    if (er?.pending.size) {
+      apiRef.current?.updateScene({ elements: apiRef.current.getSceneElementsIncludingDeleted(), captureUpdate: CaptureUpdateAction.NEVER });
+    }
+  }
+
   function endErase() {
     const er = erasing.current;
-    cancelErase();
+    dropErase();
     const api = apiRef.current;
     if (!api || !er?.pending.size) return;
     const all = api.getSceneElementsIncludingDeleted();
@@ -933,48 +943,12 @@ const CanvasPage = forwardRef(function CanvasPage({ page, onChange, onSettingsCh
     scheduleSave();
   }
 
-  // How a touched element is faded: its outline on screen (the view can't
-  // move during the gesture, so it is worked out once).
-  function fadedShape(el, st) {
-    const zoom = st.zoom.value;
-    const path = new Path2D();
-    const outline = getCuttableOutline(el);
-    if (!outline) {
-      path.rect((el.x + st.scrollX) * zoom, (el.y + st.scrollY) * zoom, el.width * zoom, el.height * zoom);
-      return { path, width: 0 };
-    }
-    outline.forEach((pt, i) => {
-      const x = (pt.x + st.scrollX) * zoom;
-      const y = (pt.y + st.scrollY) * zoom;
-      if (i) path.lineTo(x, y);
-      else path.moveTo(x, y);
-    });
-    if (outline.length === 1) path.lineTo((outline[0].x + st.scrollX) * zoom + 0.1, (outline[0].y + st.scrollY) * zoom);
-    const w = el.type === 'freedraw' ? el.strokeWidth * EXCALIDRAW_FREEDRAW_SIZE_FACTOR * 1.6 : el.strokeWidth + 2;
-    return { path, width: w * zoom + 3 };
-  }
-
-  // Fades the strokes an erase gesture has touched so far.
-  function drawPendingErasure(ctx) {
+  // Strokes the gesture has touched leave the screen at once (see rubOut).
+  function rubOutTouched() {
     const er = erasing.current;
     const api = apiRef.current;
     if (!er?.pending.size || !api) return;
-    const st = api.getAppState();
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255,255,255,0.82)';
-    ctx.fillStyle = 'rgba(255,255,255,0.82)';
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    for (const el of er.pending.values()) {
-      let shape = er.faded.get(el.id);
-      if (!shape) er.faded.set(el.id, (shape = fadedShape(el, st)));
-      if (!shape.width) ctx.fill(shape.path);
-      else {
-        ctx.lineWidth = shape.width;
-        ctx.stroke(shape.path);
-      }
-    }
-    ctx.restore();
+    rubOut(containerRef.current?.querySelector('canvas.excalidraw__canvas.static'), er.pending, api.getAppState(), er.shapes);
   }
 
   // ---------- finger scrolling, pinch, taps ----------
